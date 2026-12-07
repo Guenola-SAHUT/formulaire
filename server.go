@@ -98,11 +98,14 @@ func (handler contactHandler) ServeHTTP(response http.ResponseWriter, request *h
 	}
 	destination := handler.settings.successURL
 	if result.status != http.StatusOK {
-		errorPage, _ := url.Parse(handler.settings.errorURL)
-		query := errorPage.Query()
-		query.Set("raison", result.redirectReason())
-		errorPage.RawQuery = query.Encode()
-		destination = errorPage.String()
+		// readConfiguration validates ERROR_URL. Keep the raw value if it cannot be parsed.
+		destination = handler.settings.errorURL
+		if errorPage, err := url.Parse(handler.settings.errorURL); err == nil {
+			query := errorPage.Query()
+			query.Set("raison", result.redirectReason())
+			errorPage.RawQuery = query.Encode()
+			destination = errorPage.String()
+		}
 	}
 	http.Redirect(response, request, destination, http.StatusSeeOther)
 }
