@@ -28,7 +28,7 @@ func newContactHandler(settings configuration, logger *log.Logger) contactHandle
 	contact := contactHandler{
 		settings: settings,
 		limiter: &rateLimiter{
-			entries: make(map[netip.Addr]rateEntry),
+			entries: make(map[netip.Addr]*rateEntry),
 			limit:   settings.rateLimit,
 			window:  settings.rateWindow,
 		},
@@ -96,13 +96,13 @@ func (handler contactHandler) ServeHTTP(response http.ResponseWriter, request *h
 		}{result.message})
 		return
 	}
-	if result.outcome == "send_quota_reached" {
-		http.Error(response, result.message, result.status)
-		return
-	}
-	destination := handler.settings.errorURL
-	if result.status == http.StatusOK {
-		destination = handler.settings.successURL
+	destination := handler.settings.successURL
+	if result.status != http.StatusOK {
+		errorPage, _ := url.Parse(handler.settings.errorURL)
+		query := errorPage.Query()
+		query.Set("raison", result.redirectReason())
+		errorPage.RawQuery = query.Encode()
+		destination = errorPage.String()
 	}
 	http.Redirect(response, request, destination, http.StatusSeeOther)
 }
@@ -111,6 +111,19 @@ type contactResult struct {
 	status  int
 	outcome string
 	message string
+}
+
+func (result contactResult) redirectReason() string {
+	switch {
+	case result.outcome == "rate_limited":
+		return "limite"
+	case result.outcome == "send_quota_reached":
+		return "quota"
+	case result.status == http.StatusServiceUnavailable:
+		return "indisponible"
+	default:
+		return "invalide"
+	}
 }
 
 func (handler contactHandler) process(request *http.Request, response http.ResponseWriter, origin string) contactResult {

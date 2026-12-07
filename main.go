@@ -22,6 +22,9 @@ func main() {
 	if len(settings.trustedProxies) == 0 {
 		logger.Print("warning: TRUSTED_PROXIES is empty. Rate limits use the direct peer address.")
 	}
+	if settings.turnstileSecret == "" {
+		logger.Print("warning: TURNSTILE_SECRET is empty. Turnstile verification is disabled.")
+	}
 	server := &http.Server{
 		Addr:              settings.listenAddress,
 		Handler:           newServer(settings, logger),

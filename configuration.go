@@ -86,7 +86,7 @@ func readConfiguration() (configuration, error) {
 	}
 
 	var err error
-	settings.requestBodyLimit, err = positiveInteger("REQUEST_BODY_LIMIT_BYTES", "65536", 1<<20)
+	settings.requestBodyLimit, err = positiveInteger("REQUEST_BODY_LIMIT_BYTES", "131072", 1<<20)
 	if err != nil {
 		return settings, err
 	}

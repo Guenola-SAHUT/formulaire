@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func testSettings() configuration {
 	return configuration{
 		allowedOrigins: map[string]bool{siteOrigin: true}, successURL: siteOrigin + "/contact/merci",
 		errorURL: siteOrigin + "/contact/erreur", honeypotField: "site_web",
-		requestBodyLimit: 65536, rateLimit: 5, rateWindow: time.Hour,
+		requestBodyLimit: 131072, rateLimit: 5, rateWindow: time.Hour,
 		sendLimitPerHour: 50, sendLimitPerDay: 200,
 	}
 }
@@ -96,7 +97,7 @@ func TestHoneypot(t *testing.T) {
 }
 
 func TestRateLimit(t *testing.T) {
-	limiter := rateLimiter{entries: make(map[netip.Addr]rateEntry), limit: 2, window: time.Hour}
+	limiter := rateLimiter{entries: make(map[netip.Addr]*rateEntry), limit: 2, window: time.Hour}
 	now := time.Now()
 	first := netip.MustParseAddr("192.0.2.1")
 	second := netip.MustParseAddr("192.0.2.2")
@@ -186,15 +187,74 @@ func TestRequestRejection(t *testing.T) {
 	}
 }
 
+func TestDefaultRequestBodyLimit(t *testing.T) {
+	for name, value := range map[string]string{
+		"ALLOWED_ORIGINS": siteOrigin,
+		"SUCCESS_URL":     siteOrigin + "/contact/merci",
+		"ERROR_URL":       siteOrigin + "/contact/erreur",
+		"SMTP_HOST":       "localhost", "SMTP_TLS_MODE": "starttls",
+		"SMTP_USERNAME": "test", "SMTP_PASSWORD": "test",
+		"MAIL_FROM": "formulaire@guenola-sahut.fr", "MAIL_TO": "destination@example.com",
+	} {
+		t.Setenv(name, value)
+	}
+	t.Setenv("REQUEST_BODY_LIMIT_BYTES", "")
+	if err := os.Unsetenv("REQUEST_BODY_LIMIT_BYTES"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readConfiguration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.requestBodyLimit != 131072 {
+		t.Fatalf("default body limit = %d, want 131072", settings.requestBodyLimit)
+	}
+
+	form := sampleForm()
+	form.Set("message", strings.Repeat("🎨", 5000))
+	form.Set("nom", strings.Repeat("🎨", 200))
+	form.Set("sujet", strings.Repeat("🎨", 200))
+	form.Set("telephone", strings.Repeat("🎨", 50))
+	form.Set("cf-turnstile-response", strings.Repeat("+", 2048))
+	contact := newContactHandler(settings, log.New(io.Discard, "", 0))
+	contact.verify = func(context.Context, string, string) (bool, []string, error) {
+		return true, nil, nil
+	}
+	contact.send = func(context.Context, submission) error { return nil }
+
+	for _, test := range []struct {
+		padding int
+		status  int
+	}{{0, http.StatusOK}, {131072, http.StatusRequestEntityTooLarge}} {
+		form.Set("padding", strings.Repeat("a", test.padding))
+		response := httptest.NewRecorder()
+		contact.ServeHTTP(response, formRequest(form))
+		if response.Code != test.status {
+			t.Errorf("with %d bytes of padding: HTTP %d, want %d", test.padding, response.Code, test.status)
+		}
+	}
+}
+
 func TestErrorRedirect(t *testing.T) {
 	settings := testSettings()
+	settings.errorURL += "?lang=fr&raison=previous"
+	settings.rateLimit = 1
 	handler := newServer(settings, log.New(io.Discard, "", 0))
-	request := formRequest(url.Values{})
-	request.Header.Set("Accept", "text/html, application/json;q=0")
+	for _, reason := range []string{"invalide", "limite"} {
+		request := formRequest(url.Values{"raison": {"private data"}})
+		request.Header.Set("Accept", "text/html, application/json;q=0")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := siteOrigin + "/contact/erreur?lang=fr&raison=" + reason
+		if response.Code != http.StatusSeeOther || response.Header().Get("Location") != want {
+			t.Fatalf("unexpected response: %d %q, want redirect to %q", response.Code, response.Header().Get("Location"), want)
+		}
+	}
+
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != settings.errorURL {
-		t.Fatalf("unexpected response: %d %q", response.Code, response.Header().Get("Location"))
+	handler.ServeHTTP(response, formRequest(sampleForm()))
+	if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), "Trop de tentatives") {
+		t.Errorf("unexpected JSON response: %d %s", response.Code, response.Body)
 	}
 }
 
@@ -254,7 +314,7 @@ func TestPlaintextConfiguration(t *testing.T) {
 }
 
 func TestIPv6RateLimit(t *testing.T) {
-	limiter := rateLimiter{entries: make(map[netip.Addr]rateEntry), limit: 1, window: time.Hour}
+	limiter := rateLimiter{entries: make(map[netip.Addr]*rateEntry), limit: 1, window: time.Hour}
 	now := time.Now()
 	if !limiter.allow(netip.MustParseAddr("2001:db8:0:1::1"), now) {
 		t.Fatal("first address in the prefix was rejected")
@@ -268,20 +328,30 @@ func TestIPv6RateLimit(t *testing.T) {
 }
 
 func TestRateLimitMapCapacity(t *testing.T) {
-	limiter := rateLimiter{entries: make(map[netip.Addr]rateEntry), limit: 1, window: time.Hour}
+	limiter := rateLimiter{entries: make(map[netip.Addr]*rateEntry), limit: 1, window: time.Hour}
 	now := time.Now()
-	address := netip.MustParseAddr("192.0.2.1")
-	for range maximumRateEntries {
-		if !limiter.allow(address, now) {
+	earliest := netip.MustParseAddr("192.0.2.1")
+	address := earliest.Next()
+	if !limiter.allow(earliest, now) {
+		t.Fatal("first address was rejected")
+	}
+	for i := 1; i < maximumRateEntries; i++ {
+		if !limiter.allow(address, now.Add(time.Second)) {
 			t.Fatal("map reached capacity too early")
 		}
 		address = address.Next()
 	}
-	if limiter.allow(address, now) {
-		t.Fatal("map exceeded capacity")
+	if !limiter.allow(address, now.Add(2*time.Second)) || len(limiter.entries) != maximumRateEntries {
+		t.Fatal("map did not make room for a new client")
 	}
-	if !limiter.allow(address, now.Add(time.Hour)) || len(limiter.entries) != 1 {
-		t.Fatal("map did not evict expired entries")
+	if _, found := limiter.entries[earliest]; found {
+		t.Fatal("map did not evict the earliest expiry")
+	}
+	if limiter.allow(earliest.Next(), now.Add(2*time.Second)) {
+		t.Fatal("map lost an active client limit")
+	}
+	if !limiter.allow(earliest, now.Add(time.Hour+2*time.Second)) || len(limiter.entries) != 1 {
+		t.Fatal("map did not remove expired entries")
 	}
 }
 
@@ -330,8 +400,12 @@ func TestGlobalSendLimitAcrossClients(t *testing.T) {
 		request.Header.Set("Accept", accept)
 		response = httptest.NewRecorder()
 		contact.ServeHTTP(response, request)
-		if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), "Réessayez plus tard") {
-			t.Errorf("%s: HTTP %d, body %s", accept, response.Code, response.Body)
+		if accept == "text/html" {
+			if response.Code != http.StatusSeeOther || response.Header().Get("Location") != settings.errorURL+"?raison=quota" {
+				t.Errorf("browser: HTTP %d, location %q", response.Code, response.Header().Get("Location"))
+			}
+		} else if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), "Réessayez plus tard") {
+			t.Errorf("JSON: HTTP %d, body %s", response.Code, response.Body)
 		}
 	}
 	if delivered != 1 {

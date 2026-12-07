@@ -8,10 +8,21 @@ The service runs as one static Go binary and uses the Go standard library. The c
 
 - `GET /sante` returns `200 OK` when the service can handle HTTP requests. It does not check the relay.
 - `POST /contact` accepts a UTF-8 form with media type `application/x-www-form-urlencoded`. Send `nom`, `email`, `sujet` and `message`. The `telephone` field is optional. Leave the honeypot field empty. If Turnstile is enabled, include `cf-turnstile-response`.
-- A browser form submission receives a `303 See Other` redirect to the configured success or error page. If the service reaches the global send limit, the browser receives `429` with a French message. Create both redirect pages on the static website before deployment.
+- A browser form submission receives a `303 See Other` redirect to the configured success or error page. Create both redirect pages on the static website before deployment.
 - To receive JSON, set `Accept: application/json`. The response contains a French `message`. Status codes are `200` for success, `400` for an invalid form, `403` for a rejected origin, `413` for a large request, `415` for an unsupported format, `429` for the rate limit and `503` if verification or delivery fails. A browser can read the JSON response from an allowed origin.
 
+The error redirect sets the `raison` query parameter to one of these values:
+
+| Value | Meaning |
+| --- | --- |
+| `limite` | The visitor reached the request limit. |
+| `quota` | The service reached the global send limit. |
+| `invalide` | The service rejected the origin or form, or Turnstile rejected the token. |
+| `indisponible` | The verification service or the mail relay could not handle the request. |
+
 The service accepts up to 200 characters in the name and subject, 50 in the telephone number and 5000 in the message. Keep the name, subject and telephone number on one line. A CRLF line break in the message counts as one character. Use a single email address without a display name. Use the ASCII form of an international domain name.
+
+The default request body limit is 131072 bytes after form encoding. A message of 5000 characters can use up to 20000 UTF-8 bytes and 60000 bytes after percent encoding. The remaining space covers the other fields, the Turnstile token of up to 2048 bytes before encoding, and the field names and separators.
 
 ## Configuration
 
@@ -23,10 +34,10 @@ Set these environment variables. Copy `.env.example` to `.env` for Docker Compos
 | `ALLOWED_ORIGINS` | Required | List the origins of the form pages, separated by commas. Use the scheme, host and optional port. Omit the trailing slash. The service uses Referer only when Origin is absent. |
 | `TRUSTED_PROXIES` | Empty | List trusted proxy IP addresses or CIDR ranges, separated by commas. Include the reverse proxy address as seen by the service. An empty value ignores X-Forwarded-For and triggers a startup warning. |
 | `SUCCESS_URL` | Required | Set the full URL of the success page. Its origin must be allowed. |
-| `ERROR_URL` | Required | Set the full URL of the error page. Its origin must be allowed. |
+| `ERROR_URL` | Required | Set the full URL of the error page. Its origin must be allowed. The service sets the `raison` query parameter. |
 | `HONEYPOT_FIELD` | `site_web` | Set the name of the hidden field. Use the same name in the HTML form. The service rejects a filled or repeated field. |
-| `TURNSTILE_SECRET` | Empty | Set the secret for the site's Turnstile widget. Enable Turnstile in production. An empty value disables verification. The verified token must match the form's hostname. |
-| `REQUEST_BODY_LIMIT_BYTES` | `65536` | Limit the encoded request body size in bytes. Use an integer from 1 to 1048576. |
+| `TURNSTILE_SECRET` | Empty | Set the secret for the site's Turnstile widget. Enable Turnstile in production. An empty value disables verification and triggers a startup warning. The verified token must match the form's hostname. |
+| `REQUEST_BODY_LIMIT_BYTES` | `131072` | Limit the encoded request body size in bytes. Use an integer from 1 to 1048576. |
 | `RATE_LIMIT_REQUESTS` | `5` | Set the number of attempts per IPv4 address or IPv6 /64 prefix in each window. Attempts from an allowed origin count even when the form is invalid. |
 | `RATE_LIMIT_WINDOW` | `1h` | Set the duration of a rate limit window. Use Go duration syntax, for example `30m` or `1h`. |
 | `SEND_LIMIT_PER_HOUR` | `50` | Limit SMTP attempts across all clients in any one-hour period. Use an integer from 1 to 100000. |
@@ -91,7 +102,7 @@ The service does not store submissions. It holds the submitted fields in memory 
 
 Submission logs contain a UTC timestamp and an outcome. Diagnostics can include a listen failure reason, the function and line of an HTTP panic, the SMTP stage and numeric reply code, or known Turnstile error codes. The logs omit IP addresses, names, email addresses, tokens and message contents.
 
-The service keeps IPv4 addresses, IPv6 /64 prefixes and request counts in memory for rate limiting. It removes expired entries during subsequent traffic. At 10000 entries the service rejects new clients until it can remove expired entries. The global send limits count each attempt after validation and Turnstile verification, including failed relay attempts. All limits apply per service instance and reset when it restarts.
+The service keeps IPv4 addresses, IPv6 /64 prefixes and request counts in memory for rate limiting. It removes expired entries during subsequent traffic. At 10000 entries the service removes the entry with the earliest expiry to admit a new client. The global send limits count each attempt after validation and Turnstile verification, including failed relay attempts. All limits apply per service instance and reset when it restarts.
 
 If Turnstile is enabled, the visitor's browser runs the Cloudflare widget and the service sends its token to Cloudflare for verification. The verification request contains no submitted contact fields or visitor IP address. Describe the enabled services and their retention in the website privacy notice. Configure the reverse proxy to avoid logging form bodies and to follow the same IP address logging policy.
 

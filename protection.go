@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,16 +21,38 @@ const maximumRateEntries = 10000
 var errTurnstileUnavailable = errors.New("Turnstile verification is unavailable")
 
 type rateLimiter struct {
-	mutex       sync.Mutex
-	entries     map[netip.Addr]rateEntry
-	limit       int
-	window      time.Duration
-	nextCleanup time.Time
+	mutex   sync.Mutex
+	entries map[netip.Addr]*rateEntry
+	expiry  rateExpiryHeap
+	limit   int
+	window  time.Duration
 }
 
 type rateEntry struct {
+	address netip.Addr
 	expires time.Time
 	count   int
+}
+
+// An entry's expiry is fixed from the first request in its window.
+type rateExpiryHeap []*rateEntry
+
+func (entries rateExpiryHeap) Len() int { return len(entries) }
+func (entries rateExpiryHeap) Less(i, j int) bool {
+	return entries[i].expires.Before(entries[j].expires)
+}
+func (entries rateExpiryHeap) Swap(i, j int) {
+	entries[i], entries[j] = entries[j], entries[i]
+}
+func (entries *rateExpiryHeap) Push(value any) {
+	*entries = append(*entries, value.(*rateEntry))
+}
+func (entries *rateExpiryHeap) Pop() any {
+	last := len(*entries) - 1
+	entry := (*entries)[last]
+	(*entries)[last] = nil
+	*entries = (*entries)[:last]
+	return entry
 }
 
 func (limiter *rateLimiter) allow(address netip.Addr, now time.Time) bool {
@@ -41,28 +64,29 @@ func (limiter *rateLimiter) allow(address netip.Addr, now time.Time) bool {
 	limiter.mutex.Lock()
 	defer limiter.mutex.Unlock()
 
-	if !now.Before(limiter.nextCleanup) {
-		for address, entry := range limiter.entries {
-			if !now.Before(entry.expires) {
-				delete(limiter.entries, address)
-			}
-		}
-		limiter.nextCleanup = now.Add(min(limiter.window, time.Minute))
+	for len(limiter.expiry) > 0 && !now.Before(limiter.expiry[0].expires) {
+		limiter.evictEarliest()
 	}
 
-	entry, exists := limiter.entries[address]
-	if !exists && len(limiter.entries) >= maximumRateEntries {
-		return false
-	}
-	if !now.Before(entry.expires) {
-		entry = rateEntry{expires: now.Add(limiter.window)}
+	entry := limiter.entries[address]
+	if entry == nil {
+		if len(limiter.entries) == maximumRateEntries {
+			limiter.evictEarliest()
+		}
+		entry = &rateEntry{address: address, expires: now.Add(limiter.window)}
+		limiter.entries[address] = entry
+		heap.Push(&limiter.expiry, entry)
 	}
 	if entry.count >= limiter.limit {
 		return false
 	}
 	entry.count++
-	limiter.entries[address] = entry
 	return true
+}
+
+func (limiter *rateLimiter) evictEarliest() {
+	entry := heap.Pop(&limiter.expiry).(*rateEntry)
+	delete(limiter.entries, entry.address)
 }
 
 type sendQuota struct {
