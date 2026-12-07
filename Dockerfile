@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /source
 COPY go.mod *.go ./
 RUN mkdir -p /go-temporary && CGO_ENABLED=0 GOCACHE=/go-cache GOTMPDIR=/go-temporary go build -trimpath -ldflags="-s -w" -o /formulaire .
