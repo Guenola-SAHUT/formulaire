@@ -23,6 +23,8 @@ type configuration struct {
 	requestBodyLimit int64
 	rateLimit        int
 	rateWindow       time.Duration
+	sendLimitPerHour int
+	sendLimitPerDay  int
 	relay            smtpRelay
 }
 
@@ -96,6 +98,20 @@ func readConfiguration() (configuration, error) {
 	settings.rateWindow, err = time.ParseDuration(environment("RATE_LIMIT_WINDOW", "1h"))
 	if err != nil || settings.rateWindow <= 0 {
 		return settings, fmt.Errorf("RATE_LIMIT_WINDOW requires a positive Go duration")
+	}
+
+	for _, quota := range []struct {
+		name, fallback string
+		limit          *int
+	}{
+		{"SEND_LIMIT_PER_HOUR", "50", &settings.sendLimitPerHour},
+		{"SEND_LIMIT_PER_DAY", "200", &settings.sendLimitPerDay},
+	} {
+		limit, err := positiveInteger(quota.name, quota.fallback, 100000)
+		if err != nil {
+			return settings, err
+		}
+		*quota.limit = int(limit)
 	}
 
 	settings.relay, err = readRelayConfiguration()

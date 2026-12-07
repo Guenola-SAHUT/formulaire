@@ -33,15 +33,15 @@ func validateForm(values url.Values) (submission, string) {
 		}
 	}
 	switch {
-	case form.name == "" || utf8.RuneCountInString(form.name) > 200:
-		return form, "Indiquez votre nom (200 caractères maximum)."
+	case !validHeader(values.Get("nom")) || form.name == "" || utf8.RuneCountInString(form.name) > 200:
+		return form, "Indiquez votre nom sur une seule ligne (200 caractères maximum)."
 	case !validHeader(values.Get("email")) || !validAddress(form.email):
 		return form, "Indiquez une adresse e-mail valide."
-	case utf8.RuneCountInString(form.telephone) > 50:
-		return form, "Le numéro de téléphone doit contenir au maximum 50 caractères."
+	case !validHeader(values.Get("telephone")) || utf8.RuneCountInString(form.telephone) > 50:
+		return form, "Indiquez le numéro de téléphone sur une seule ligne (50 caractères maximum)."
 	case !validHeader(values.Get("sujet")) || form.subject == "" || utf8.RuneCountInString(form.subject) > 200:
 		return form, "Indiquez un sujet sur une seule ligne (200 caractères maximum)."
-	case strings.TrimSpace(form.message) == "" || utf8.RuneCountInString(values.Get("message")) > 5000:
+	case strings.TrimSpace(form.message) == "" || utf8.RuneCountInString(form.message) > 5000:
 		return form, "Saisissez un message de 5000 caractères maximum."
 	}
 	return form, ""

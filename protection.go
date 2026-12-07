@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,11 @@ type rateEntry struct {
 }
 
 func (limiter *rateLimiter) allow(address netip.Addr, now time.Time) bool {
+	address = address.Unmap()
+	if address.Is6() {
+		address = netip.PrefixFrom(address, 64).Masked().Addr()
+	}
+
 	limiter.mutex.Lock()
 	defer limiter.mutex.Unlock()
 
@@ -57,6 +63,53 @@ func (limiter *rateLimiter) allow(address netip.Addr, now time.Time) bool {
 	entry.count++
 	limiter.entries[address] = entry
 	return true
+}
+
+type sendQuota struct {
+	mutex  sync.Mutex
+	hourly sendWindow
+	daily  sendWindow
+}
+
+type sendWindow struct {
+	attempts []time.Time
+	first    int
+	count    int
+}
+
+func newSendQuota(hourly, daily int) *sendQuota {
+	return &sendQuota{
+		hourly: sendWindow{attempts: make([]time.Time, hourly)},
+		daily:  sendWindow{attempts: make([]time.Time, daily)},
+	}
+}
+
+func (quota *sendQuota) allow(clock func() time.Time) bool {
+	quota.mutex.Lock()
+	defer quota.mutex.Unlock()
+
+	now := clock()
+	quota.hourly.expire(now.Add(-time.Hour))
+	quota.daily.expire(now.Add(-24 * time.Hour))
+	if quota.hourly.count == len(quota.hourly.attempts) || quota.daily.count == len(quota.daily.attempts) {
+		return false
+	}
+	quota.hourly.record(now)
+	quota.daily.record(now)
+	return true
+}
+
+func (window *sendWindow) expire(cutoff time.Time) {
+	for window.count > 0 && !window.attempts[window.first].After(cutoff) {
+		window.first = (window.first + 1) % len(window.attempts)
+		window.count--
+	}
+}
+
+func (window *sendWindow) record(now time.Time) {
+	next := (window.first + window.count) % len(window.attempts)
+	window.attempts[next] = now
+	window.count++
 }
 
 func requestOrigin(request *http.Request) string {
@@ -111,32 +164,49 @@ type turnstileVerifier struct {
 	client   *http.Client
 }
 
-func (verifier turnstileVerifier) verify(ctx context.Context, token, hostname string) (bool, error) {
+func (verifier turnstileVerifier) verify(ctx context.Context, token, hostname string) (bool, []string, error) {
 	if len(token) == 0 || len(token) > 2048 {
-		return false, nil
+		return false, nil, nil
 	}
 
 	values := url.Values{"secret": {verifier.secret}, "response": {token}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, verifier.endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response, err := verifier.client.Do(request)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return false, errTurnstileUnavailable
-	}
-
 	var result struct {
-		Success  bool   `json:"success"`
-		Hostname string `json:"hostname"`
+		Success    bool     `json:"success"`
+		Hostname   string   `json:"hostname"`
+		ErrorCodes []string `json:"error-codes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&result); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return result.Success && strings.EqualFold(result.Hostname, hostname), nil
+	codes := safeTurnstileCodes(result.ErrorCodes)
+	if response.StatusCode != http.StatusOK {
+		return false, codes, errTurnstileUnavailable
+	}
+	return result.Success && strings.EqualFold(result.Hostname, hostname), codes, nil
+}
+
+func safeTurnstileCodes(codes []string) []string {
+	var safe []string
+	for _, code := range codes {
+		switch code {
+		case "missing-input-secret", "invalid-input-secret", "missing-input-response",
+			"invalid-input-response", "bad-request", "timeout-or-duplicate", "internal-error":
+		default:
+			code = "unknown"
+		}
+		if !slices.Contains(safe, code) {
+			safe = append(safe, code)
+		}
+	}
+	return safe
 }

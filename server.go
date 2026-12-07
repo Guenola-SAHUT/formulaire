@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -17,12 +18,13 @@ import (
 type contactHandler struct {
 	settings configuration
 	limiter  *rateLimiter
-	verify   func(context.Context, string, string) (bool, error)
+	quota    *sendQuota
+	verify   func(context.Context, string, string) (bool, []string, error)
 	send     func(context.Context, submission) error
 	logger   *log.Logger
 }
 
-func newServer(settings configuration, logger *log.Logger) *http.ServeMux {
+func newContactHandler(settings configuration, logger *log.Logger) contactHandler {
 	contact := contactHandler{
 		settings: settings,
 		limiter: &rateLimiter{
@@ -30,6 +32,7 @@ func newServer(settings configuration, logger *log.Logger) *http.ServeMux {
 			limit:   settings.rateLimit,
 			window:  settings.rateWindow,
 		},
+		quota:  newSendQuota(settings.sendLimitPerHour, settings.sendLimitPerDay),
 		send:   settings.relay.send,
 		logger: logger,
 	}
@@ -45,13 +48,34 @@ func newServer(settings configuration, logger *log.Logger) *http.ServeMux {
 		contact.verify = verifier.verify
 	}
 
+	return contact
+}
+
+func newServer(settings configuration, logger *log.Logger) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /contact", contact)
+	mux.Handle("POST /contact", newContactHandler(settings, logger))
 	mux.HandleFunc("GET /sante", func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		response.Write([]byte("OK\n"))
 	})
-	return mux
+	return logHTTPPanics(mux, logger)
+}
+
+func logHTTPPanics(handler http.Handler, logger *log.Logger) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		defer func() {
+			if failure := recover(); failure != nil {
+				if failure != http.ErrAbortHandler {
+					var stack [1]uintptr
+					frames := runtime.Callers(3, stack[:])
+					frame, _ := runtime.CallersFrames(stack[:frames]).Next()
+					logger.Printf("http_panic function=%s line=%d", frame.Function, frame.Line)
+				}
+				panic(http.ErrAbortHandler)
+			}
+		}()
+		handler.ServeHTTP(response, request)
+	})
 }
 
 func (handler contactHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
@@ -70,6 +94,10 @@ func (handler contactHandler) ServeHTTP(response http.ResponseWriter, request *h
 		json.NewEncoder(response).Encode(struct {
 			Message string `json:"message"`
 		}{result.message})
+		return
+	}
+	if result.outcome == "send_quota_reached" {
+		http.Error(response, result.message, result.status)
 		return
 	}
 	destination := handler.settings.errorURL
@@ -116,7 +144,10 @@ func (handler contactHandler) process(request *http.Request, response http.Respo
 
 	if handler.verify != nil {
 		source, _ := url.Parse(origin)
-		valid, err := handler.verify(request.Context(), request.PostForm.Get("cf-turnstile-response"), source.Hostname())
+		valid, codes, err := handler.verify(request.Context(), request.PostForm.Get("cf-turnstile-response"), source.Hostname())
+		if len(codes) != 0 {
+			handler.logger.Printf("turnstile_error_codes codes=%s", strings.Join(codes, ","))
+		}
 		if err != nil {
 			return contactResult{http.StatusServiceUnavailable, "turnstile_unavailable", "La vérification est indisponible. Réessayez plus tard."}
 		}
@@ -124,7 +155,14 @@ func (handler contactHandler) process(request *http.Request, response http.Respo
 			return contactResult{http.StatusBadRequest, "turnstile_rejected", "La vérification a échoué. Réessayez."}
 		}
 	}
-	if err := handler.send(request.Context(), form); err != nil {
+	if !handler.quota.allow(time.Now) {
+		return contactResult{http.StatusTooManyRequests, "send_quota_reached", "La limite d’envoi du formulaire est atteinte. Réessayez plus tard."}
+	}
+	if err := handler.send(context.WithoutCancel(request.Context()), form); err != nil {
+		var failure smtpFailure
+		if errors.As(err, &failure) {
+			handler.logger.Printf("relay_error %s", failure)
+		}
 		return contactResult{http.StatusServiceUnavailable, "relay_failed", "Le message n’a pas pu être envoyé. Réessayez plus tard."}
 	}
 	return contactResult{http.StatusOK, "sent", "Votre message a été envoyé."}

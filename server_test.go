@@ -29,6 +29,7 @@ func testSettings() configuration {
 		allowedOrigins: map[string]bool{siteOrigin: true}, successURL: siteOrigin + "/contact/merci",
 		errorURL: siteOrigin + "/contact/erreur", honeypotField: "site_web",
 		requestBodyLimit: 65536, rateLimit: 5, rateWindow: time.Hour,
+		sendLimitPerHour: 50, sendLimitPerDay: 200,
 	}
 }
 
@@ -60,6 +61,10 @@ func TestValidation(t *testing.T) {
 		{"subject injection", "sujet", []string{"Peinture\r\nBcc: other@example.net"}, false},
 		{"email injection", "email", []string{"visiteur@example.net\r\n"}, false},
 		{"message newline", "message", []string{"Bonjour.\r\nÀ bientôt."}, true},
+		{"message at limit with CRLF", "message", []string{strings.Repeat("a\r\n", 2500)}, true},
+		{"message above limit with CRLF", "message", []string{strings.Repeat("a\r\n", 2500) + "b"}, false},
+		{"name newline", "nom", []string{"Camille\r\n"}, false},
+		{"telephone newline", "telephone", []string{"0123\n4567"}, false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -210,13 +215,16 @@ func TestTurnstile(t *testing.T) {
 					request.PostForm.Get("secret") != "test-secret" || request.PostForm.Get("response") != test.token || test.token == "" {
 					t.Error("unexpected verification request")
 				}
-				fmt.Fprintf(response, `{"success":%t,"hostname":%q}`, test.success, test.hostname)
+				fmt.Fprintf(response, `{"success":%t,"hostname":%q,"error-codes":["invalid-input-response","visitor@example.net"]}`, test.success, test.hostname)
 			}))
 			defer fake.Close()
 			verifier := turnstileVerifier{secret: "test-secret", endpoint: fake.URL, client: fake.Client()}
-			allowed, err := verifier.verify(context.Background(), test.token, "test.guenola-sahut.fr")
+			allowed, codes, err := verifier.verify(context.Background(), test.token, "test.guenola-sahut.fr")
 			if err != nil || allowed != test.allowed {
 				t.Fatalf("allowed = %v, error = %v", allowed, err)
+			}
+			if test.token != "" && strings.Join(codes, ",") != "invalid-input-response,unknown" {
+				t.Fatalf("unexpected verification codes %q", codes)
 			}
 		})
 	}
@@ -243,4 +251,123 @@ func TestPlaintextConfiguration(t *testing.T) {
 	if _, err := readRelayConfiguration(); err == nil {
 		t.Fatal("expected to refuse plaintext credentials")
 	}
+}
+
+func TestIPv6RateLimit(t *testing.T) {
+	limiter := rateLimiter{entries: make(map[netip.Addr]rateEntry), limit: 1, window: time.Hour}
+	now := time.Now()
+	if !limiter.allow(netip.MustParseAddr("2001:db8:0:1::1"), now) {
+		t.Fatal("first address in the prefix was rejected")
+	}
+	if limiter.allow(netip.MustParseAddr("2001:db8:0:1::2"), now) {
+		t.Fatal("another address in the same IPv6 /64 bypassed the limit")
+	}
+	if !limiter.allow(netip.MustParseAddr("2001:db8:0:2::1"), now) {
+		t.Fatal("another IPv6 /64 should have its own limit")
+	}
+}
+
+func TestRateLimitMapCapacity(t *testing.T) {
+	limiter := rateLimiter{entries: make(map[netip.Addr]rateEntry), limit: 1, window: time.Hour}
+	now := time.Now()
+	address := netip.MustParseAddr("192.0.2.1")
+	for range maximumRateEntries {
+		if !limiter.allow(address, now) {
+			t.Fatal("map reached capacity too early")
+		}
+		address = address.Next()
+	}
+	if limiter.allow(address, now) {
+		t.Fatal("map exceeded capacity")
+	}
+	if !limiter.allow(address, now.Add(time.Hour)) || len(limiter.entries) != 1 {
+		t.Fatal("map did not evict expired entries")
+	}
+}
+
+func TestSendQuota(t *testing.T) {
+	quota := newSendQuota(2, 3)
+	now := time.Now()
+
+	for _, test := range []struct {
+		elapsed time.Duration
+		allowed bool
+	}{
+		{0, true},
+		{time.Minute, true},
+		{time.Hour - time.Second, false},
+		{time.Hour, true},
+		{2 * time.Hour, false},
+		{24*time.Hour - time.Second, false},
+		{24 * time.Hour, true},
+	} {
+		if got := quota.allow(func() time.Time { return now.Add(test.elapsed) }); got != test.allowed {
+			t.Errorf("at %v: allowed = %v, want %v", test.elapsed, got, test.allowed)
+		}
+	}
+}
+
+func TestGlobalSendLimitAcrossClients(t *testing.T) {
+	settings := testSettings()
+	settings.sendLimitPerHour = 1
+	contact := newContactHandler(settings, log.New(io.Discard, "", 0))
+	var delivered int
+	contact.send = func(context.Context, submission) error {
+		delivered++
+		return nil
+	}
+
+	first := formRequest(sampleForm())
+	first.RemoteAddr = "192.0.2.1:1234"
+	response := httptest.NewRecorder()
+	contact.ServeHTTP(response, first)
+	if response.Code != http.StatusOK {
+		t.Fatalf("first request: HTTP %d", response.Code)
+	}
+	for index, accept := range []string{"application/json", "text/html"} {
+		request := formRequest(sampleForm())
+		request.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", index+2)
+		request.Header.Set("Accept", accept)
+		response = httptest.NewRecorder()
+		contact.ServeHTTP(response, request)
+		if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), "Réessayez plus tard") {
+			t.Errorf("%s: HTTP %d, body %s", accept, response.Code, response.Body)
+		}
+	}
+	if delivered != 1 {
+		t.Errorf("sent %d messages, want 1", delivered)
+	}
+}
+
+func TestDeliveryContinuesIfClientDisconnects(t *testing.T) {
+	contact := newContactHandler(testSettings(), log.New(io.Discard, "", 0))
+	request := formRequest(sampleForm())
+	ctx, cancel := context.WithCancel(request.Context())
+	request = request.WithContext(ctx)
+	cancel()
+	contact.send = func(ctx context.Context, _ submission) error {
+		return ctx.Err()
+	}
+	response := httptest.NewRecorder()
+	contact.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Errorf("delivery failed after cancellation: HTTP %d", response.Code)
+	}
+}
+
+func TestHTTPPanicLogOmitsRequestData(t *testing.T) {
+	var logs bytes.Buffer
+	handler := logHTTPPanics(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("visitor@example.net")
+	}), log.New(&logs, "", 0))
+
+	defer func() {
+		if recovered := recover(); recovered != http.ErrAbortHandler {
+			t.Errorf("server did not abort the response: %v", recovered)
+		}
+		if !strings.HasPrefix(logs.String(), "http_panic function=") || strings.Contains(logs.String(), "@") {
+			t.Errorf("unexpected panic log: %q", logs.String())
+		}
+	}()
+	handler.ServeHTTP(httptest.NewRecorder(), formRequest(sampleForm()))
 }

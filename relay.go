@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -23,6 +25,26 @@ type smtpRelay struct {
 	tlsConfiguration *tls.Config
 }
 
+type smtpFailure struct {
+	stage string
+	code  int
+}
+
+func (failure smtpFailure) Error() string {
+	if failure.code == 0 {
+		return "stage=" + failure.stage
+	}
+	return fmt.Sprintf("stage=%s code=%d", failure.stage, failure.code)
+}
+
+func relayFailure(stage string, err error) smtpFailure {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return smtpFailure{stage: stage, code: reply.Code}
+	}
+	return smtpFailure{stage: stage}
+}
+
 func (relay smtpRelay) send(ctx context.Context, form submission) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -30,7 +52,7 @@ func (relay smtpRelay) send(ctx context.Context, form submission) error {
 	var dialer net.Dialer
 	connection, err := dialer.DialContext(ctx, "tcp", relay.address)
 	if err != nil {
-		return err
+		return relayFailure("connect", err)
 	}
 	closeConnection := connection.Close
 	defer closeConnection()
@@ -39,7 +61,7 @@ func (relay smtpRelay) send(ctx context.Context, form submission) error {
 
 	deadline, _ := ctx.Deadline()
 	if err := connection.SetDeadline(deadline); err != nil {
-		return err
+		return relayFailure("set_deadline", err)
 	}
 
 	tlsConfiguration := &tls.Config{ServerName: relay.host, MinVersion: tls.VersionTLS12}
@@ -47,40 +69,47 @@ func (relay smtpRelay) send(ctx context.Context, form submission) error {
 		tlsConfiguration = relay.tlsConfiguration
 	}
 	if relay.mode == "implicit" {
-		connection = tls.Client(connection, tlsConfiguration)
+		secured := tls.Client(connection, tlsConfiguration)
+		if err := secured.HandshakeContext(ctx); err != nil {
+			return relayFailure("tls_handshake", err)
+		}
+		connection = secured
 	}
 
 	client, err := smtp.NewClient(connection, relay.host)
 	if err != nil {
-		return err
+		return relayFailure("greeting", err)
 	}
 	defer client.Close()
+	if err := client.Hello("localhost"); err != nil {
+		return relayFailure("hello", err)
+	}
 
 	if relay.mode == "starttls" {
 		if err := client.StartTLS(tlsConfiguration); err != nil {
-			return err
+			return relayFailure("starttls", err)
 		}
 	}
 	if relay.mode != "plaintext" {
 		if err := relay.authenticate(client); err != nil {
-			return err
+			return relayFailure("authenticate", err)
 		}
 	}
 	if err := client.Mail(relay.from); err != nil {
-		return err
+		return relayFailure("mail_from", err)
 	}
 	if err := client.Rcpt(relay.to); err != nil {
-		return err
+		return relayFailure("rcpt_to", err)
 	}
 	writer, err := client.Data()
 	if err != nil {
-		return err
+		return relayFailure("data", err)
 	}
 	if _, err := writer.Write(relay.email(form)); err != nil {
-		return err
+		return relayFailure("write_message", err)
 	}
 	if err := writer.Close(); err != nil {
-		return err
+		return relayFailure("accept_message", err)
 	}
 
 	// The relay accepted the message. A disconnect at QUIT cannot undo it.
@@ -140,6 +169,8 @@ func (relay smtpRelay) email(form submission) []byte {
 	fmt.Fprintf(&message, "From: %s\r\nTo: %s\r\nReply-To: %s\r\nSubject: %s\r\n",
 		relay.from, relay.to, form.email, encoded)
 	fmt.Fprintf(&message, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
+	domain := relay.from[strings.LastIndexByte(relay.from, '@')+1:]
+	fmt.Fprintf(&message, "Message-ID: <%s@%s>\r\n", rand.Text(), domain)
 	message.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
 
 	body := quotedprintable.NewWriter(&message)

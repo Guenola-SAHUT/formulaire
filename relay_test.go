@@ -87,8 +87,8 @@ func TestContactEndToEnd(t *testing.T) {
 			}
 			if !test.available {
 				if response.StatusCode != http.StatusServiceUnavailable || len(delivered.commands) != 2 ||
-					delivered.commands[1] != "STARTTLS" || logs.String() != "relay_failed\n" {
-					t.Fatalf("expected to stop at STARTTLS, got HTTP %d and %q", response.StatusCode, delivered.commands)
+					delivered.commands[1] != "STARTTLS" || logs.String() != "relay_error stage=starttls code=454\nrelay_failed\n" {
+					t.Fatalf("expected to stop at STARTTLS, got HTTP %d, commands %q and logs %q", response.StatusCode, delivered.commands, logs.String())
 				}
 				return
 			}
@@ -205,7 +205,7 @@ func (delivery *relayResult) receive(listener *net.TCPListener, serverTLS *tls.C
 			return err
 		}
 		if !available {
-			return writer.PrintfLine("454 TLS unavailable")
+			return writer.PrintfLine("454 TLS unavailable for formulaire@guenola-sahut.fr")
 		}
 		if err := writer.PrintfLine("220 Ready for TLS"); err != nil {
 			return err
@@ -285,4 +285,21 @@ func relayCertificates(t *testing.T) (*tls.Config, *tls.Config) {
 	roots.AddCert(certificate)
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}}, MinVersion: tls.VersionTLS12},
 		&tls.Config{ServerName: "127.0.0.1", RootCAs: roots, MinVersion: tls.VersionTLS12}
+}
+
+func TestMessageIdentifier(t *testing.T) {
+	relay := smtpRelay{from: "formulaire@guenola-sahut.fr"}
+	form, _ := validateForm(sampleForm())
+	identifier := func() string {
+		t.Helper()
+		message, err := mail.ReadMessage(bytes.NewReader(relay.email(form)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return message.Header.Get("Message-ID")
+	}
+	first, second := identifier(), identifier()
+	if !strings.HasPrefix(first, "<") || !strings.HasSuffix(first, "@guenola-sahut.fr>") || first == second {
+		t.Fatalf("expected unique identifiers on the sender domain, got %q and %q", first, second)
+	}
 }

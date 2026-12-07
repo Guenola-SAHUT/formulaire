@@ -5,6 +5,15 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     read_only: true
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
     cap_drop:
       - ALL
     restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.54.0/28
+          gateway: 172.30.54.1
